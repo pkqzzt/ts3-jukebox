@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-11-29
+
+### Added
+- 跨音源自动替补：某个音源无法播放（如 Apple Music 在账号地区没有版权）时，自动到另一个音源搜同一首歌并播放，
+  歌曲信息里会标注「网易云替补」（`server.auto_fallback`，默认开启）
+- 简繁歌名匹配：中文歌名简繁不同（到时说爱我 / 到時說愛我）也能匹配上
+
+### Changed
+- 「Media is unavailable in this storefront」的错误提示改为中文「这首歌在你的 Apple Music 地区没有版权」
+
 ## [1.7.1] - 2026-11-17
 
 ### Added

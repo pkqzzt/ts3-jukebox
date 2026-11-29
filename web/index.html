@@ -411,7 +411,7 @@ async function refresh(){
   const c=d.current; currentSong=c; lastPos=d.position||0;
   const pos0=d.position||0;
   $('npTitle').textContent=c?(c.status==='downloading'?'下载中 · '+c.name:c.name):(pos0>0?'正在播放…':'暂无播放');
-  $('npArtist').textContent=c?(c.artist||'—'):'—';
+  $('npArtist').textContent=c?((c.artist||'—')+(c.fallback?' · '+(c.fallback==='netease'?'网易云':'Apple Music')+'替补':'')):'—';
   const cv=c&&c.cover?c.cover:'';
   if(cv!==lastCover){lastCover=cv;$('coverWrap').innerHTML=coverHtml(cv,'cover')}
   const pos=d.position||0,len=d.length||0;

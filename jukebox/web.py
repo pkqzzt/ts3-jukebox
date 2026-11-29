@@ -1,11 +1,13 @@
 """HTTP panel, queue engine and worker."""
 from __future__ import annotations
 
+import difflib
 import hashlib
 import hmac
 import json
 import os
 import queue as queue_mod
+import re
 import secrets
 import sys
 import threading
@@ -28,6 +30,42 @@ def _label(item: dict) -> str:
     return "%s%s" % (item.get("name", ""), " - " + artist if artist else "")
 
 
+def _norm(text) -> str:
+    text = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", str(text or "").lower())
+    return text
+
+
+def _ratio(a, b) -> float:
+    a, b = _norm(a), _norm(b)
+    if not a or not b:
+        return 0.0
+    return 1.0 if a == b else difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _shared_chars(a, b) -> int:
+    return len(set(_norm(a)) & set(_norm(b)))
+
+
+def best_match(candidates, name, artist):
+    """Pick the closest track by name/artist; None when nothing is close enough.
+
+    Simplified/traditional Chinese titles often differ (到时说爱我 vs 到時說愛我),
+    so an exact artist plus a couple of shared characters is accepted too.
+    """
+    best, best_score = None, 0.0
+    for track in candidates or []:
+        cand_name = track.get("name")
+        name_score = _ratio(name, cand_name)
+        artist_score = _ratio(artist, track.get("artist")) if artist else 0.5
+        if name_score < 0.6:
+            if not (artist and artist_score >= 0.85 and _shared_chars(name, cand_name) >= 2):
+                continue
+        score = 0.7 * name_score + 0.3 * artist_score
+        if score > best_score:
+            best, best_score = track, score
+    return best
+
+
 class Jukebox:
     """Owns the queue, the current track and the plugin instances."""
 
@@ -41,6 +79,7 @@ class Jukebox:
         )
         self.password = str(config.get("server", "password", "change-me"))
         self.worker_enabled = bool(config.get("server", "worker", True))
+        self.auto_fallback = bool(config.get("server", "auto_fallback", True))
         self.cookie_name = str(config.get("server", "cookie_name", "jukebox_auth"))
         self.rate_limit = int(config.get("server", "rate_limit", 5))
         self.rate_window = int(config.get("server", "rate_window", 60))
@@ -307,14 +346,62 @@ class Jukebox:
         threading.Thread(target=self._prepare_and_play, args=(item, plugin), daemon=True).start()
         return True
 
+    def _fallback_play(self, item, failed_plugin):
+        """Try the same song on another source when the chosen one cannot stream it."""
+        if not self.auto_fallback:
+            return None
+        name = str(item.get("name") or "").strip()
+        artist = str(item.get("artist") or "").strip()
+        if not name:
+            return None
+        for pid, other in self.plugins.items():
+            if pid == failed_plugin.id or not callable(getattr(other, "search", None)):
+                continue
+            try:
+                candidates = other.search(("%s %s" % (name, artist)).strip(), limit=10)
+            except Exception:
+                continue
+            track = best_match(candidates, name, artist)
+            if not track:
+                continue
+            try:
+                url = other.prepare(track, self.media)
+            except Exception:
+                continue
+            return url, pid, track
+        return None
+
     def _prepare_and_play(self, item, plugin):
         try:
             url = plugin.prepare(item, self.media)
         except Exception as exc:
+            fallback = None
+            try:
+                fallback = self._fallback_play(item, plugin)
+            except Exception:
+                fallback = None
+            if fallback:
+                url, alt_id, alt_track = fallback
+                print("fallback %s -> %s: %r" % (plugin.id, alt_id, item.get("name")), file=sys.stderr)
+                with self.lock:
+                    if self.current is not item:
+                        return
+                    item["fallback"] = alt_id
+                    item["status"] = "playing"
+                    self.save_state()
+                try:
+                    self.bot.play(url)
+                    self.bot.set_description("正在播放：" + _label(item) + "（%s 替补）" % alt_id)
+                except Exception:
+                    pass
+                return
+            message = str(exc)
+            if "unavailable in this storefront" in message:
+                message = "这首歌在你的 Apple Music 地区没有版权"
             print("prepare failed for %r: %s" % (item.get("name"), exc), file=sys.stderr)
             with self.lock:
                 item["status"] = "error"
-                item["error"] = str(exc)[-200:]
+                item["error"] = message[-200:]
                 if self.current is item:
                     self.current = None
                 self.save_state()

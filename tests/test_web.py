@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from jukebox.config import Config
 from jukebox.media import MediaServer
-from jukebox.plugins.base import Plugin
+from jukebox.plugins.base import Plugin, PluginError
 from jukebox.web import build_server
 
 warnings.filterwarnings("ignore", category=ResourceWarning)
@@ -45,6 +45,22 @@ class FakePlugin(Plugin):
         return {"source": self.id, "id": "pl1", "title": "Test List", "artist": "tester", "cover": "",
                 "tracks": [{"source": self.id, "id": "p1", "name": "P1", "artist": "a"},
                            {"source": self.id, "id": "p2", "name": "P2", "artist": "b"}]}
+
+
+class BrokenPlugin(FakePlugin):
+    id = "broken"
+    title = "Broken"
+
+    def prepare(self, track, media):
+        raise PluginError("unavailable in this storefront")
+
+
+class FallbackPlugin(FakePlugin):
+    id = "fallback"
+    title = "Fallback"
+
+    def search(self, query, limit=20):
+        return [{"source": self.id, "id": "f1", "name": "Song", "artist": "A"}]
 
 
 class FakeBot:
@@ -256,6 +272,38 @@ class PlaylistTests(PanelTestCase):
         _, state = self.request("/api/state")
         self.assertEqual(state["current"]["name"], "B1")
         self.assertEqual([x["name"] for x in state["queue"]], ["B2"])
+
+
+class FallbackTests(PanelTestCase):
+    def setUp(self):
+        super().setUp()
+        self.app.plugins["broken"] = BrokenPlugin({}, self.tmp.name)
+        self.app.plugins["fallback"] = FallbackPlugin({}, self.tmp.name)
+
+    def test_broken_source_falls_back(self):
+        self.request("/api/add", "POST", {"source": "broken", "id": "1", "name": "Song", "artist": "A"})
+        deadline = time.time() + 3
+        state = {}
+        while time.time() < deadline:
+            _, state = self.request("/api/state")
+            if state.get("current"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(state["current"]["status"], "playing")
+        self.assertIn(state["current"]["fallback"], ("fake", "fallback"))
+        self.assertTrue(any("/play/" in c for c in self.bot.calls))
+
+    def test_best_match_scoring(self):
+        from jukebox.web import best_match
+
+        candidates = [{"name": "别的歌", "artist": "X"}, {"name": "Song", "artist": "A"}]
+        self.assertEqual(best_match(candidates, "Song", "A")["name"], "Song")
+        self.assertIsNone(best_match(candidates, "完全不相关", "Z"))
+        # traditional vs simplified title, same artist
+        self.assertEqual(
+            best_match([{"name": "到时说爱我", "artist": "Sun大同"}], "到時說愛我", "Sun大同")["name"],
+            "到时说爱我",
+        )
 
 
 class PublicPlaylistTests(PanelTestCase):
